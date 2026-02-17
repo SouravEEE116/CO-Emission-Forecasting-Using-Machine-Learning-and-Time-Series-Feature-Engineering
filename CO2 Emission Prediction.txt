@@ -1,0 +1,525 @@
+# ==========================
+# 1. Install / Import Packages
+# ==========================
+!pip install -q xgboost lightgbm shap
+
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import warnings
+warnings.filterwarnings('ignore')
+plt.style.use('seaborn')
+
+from sklearn.model_selection import train_test_split, TimeSeriesSplit
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.linear_model import LinearRegression, Ridge
+from sklearn.svm import SVR
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.neural_network import MLPRegressor
+import xgboost as xgb
+import lightgbm as lgb
+import joblib
+
+
+# ==========================
+# 2. Load Dataset
+# ==========================
+DATA_PATH = '/kaggle/input/co2-emissions-by-country/co2_emissions_kt_by_country.csv'
+df = pd.read_csv(DATA_PATH)
+
+print("Dataset shape:", df.shape)
+display(df.head())
+
+# Columns and info
+print("Columns:", df.columns.tolist())
+print("\nInfo:")
+print(df.info())
+display(df.describe().T)
+
+# Check missing values
+missing = df.isna().sum()
+missing = missing[missing > 0].sort_values(ascending=False)
+print("\nMissing values per column:\n", missing)
+
+
+# ==========================
+# 3. Set main columns
+# ==========================
+CO2_COL = 'value'              # target
+YEAR_COL = 'year'              # time
+COUNTRY_COL = 'country_name'   # categorical
+
+print(f"Using columns -> CO2: {CO2_COL}, Year: {YEAR_COL}, Country: {COUNTRY_COL}")
+
+# Drop rows with missing target
+df = df.dropna(subset=[CO2_COL])
+print("After dropping rows with missing target:", df.shape)
+
+
+# ==========================
+# 4. Candidate features (numeric)
+# ==========================
+# This dataset only has 'year' as numeric feature for now
+candidates = [YEAR_COL]  # you can add more numeric features if available
+features = candidates + [COUNTRY_COL]
+
+print("Selected features:", features)
+
+# ==========================
+# 5. Sort and create lag features
+# ==========================
+df = df.sort_values([COUNTRY_COL, YEAR_COL])
+
+# Create lag features
+LAGS = [1,2,3]
+for lag in LAGS:
+    df[f'co2_lag_{lag}'] = df.groupby(COUNTRY_COL)[CO2_COL].shift(lag)
+
+# Rolling mean
+df['co2_roll_mean_3'] = df.groupby(COUNTRY_COL)[CO2_COL].rolling(window=3, min_periods=1).mean().reset_index(level=0, drop=True)
+
+# Drop rows with missing lag values
+df = df.dropna(subset=[f'co2_lag_{max(LAGS)}'])
+print("After lag features:", df.shape)
+
+
+# ==========================
+# 6. Final feature list
+# ==========================
+final_feats = []
+final_feats += candidates
+for lag in LAGS:
+    final_feats.append(f'co2_lag_{lag}')
+final_feats.append('co2_roll_mean_3')
+final_feats.append(COUNTRY_COL)
+
+print("Final features:", final_feats)
+
+
+# ==========================
+# 7. Train-test split (time-based)
+# ==========================
+last_year = int(df[YEAR_COL].max())
+TEST_START_YEAR = last_year - 4
+train_df = df[df[YEAR_COL] < TEST_START_YEAR].copy()
+test_df = df[df[YEAR_COL] >= TEST_START_YEAR].copy()
+print(f"Train up to year {TEST_START_YEAR-1}, Test from year {TEST_START_YEAR}")
+
+X_train = train_df[final_feats].copy()
+y_train = train_df[CO2_COL].copy()
+X_test = test_df[final_feats].copy()
+y_test = test_df[CO2_COL].copy()
+
+print("Train shape:", X_train.shape, "Test shape:", X_test.shape)
+
+
+
+# ==========================
+# 8. Preprocessing
+# ==========================
+numeric_feats = [c for c in final_feats if c != COUNTRY_COL and pd.api.types.is_numeric_dtype(df[c])]
+categorical_feats = [COUNTRY_COL]
+
+num_pipe = Pipeline([('scaler', StandardScaler())])
+cat_pipe = Pipeline([('ohe', OneHotEncoder(handle_unknown='ignore', sparse=False))])
+
+preprocessor = ColumnTransformer([
+    ('num', num_pipe, numeric_feats),
+    ('cat', cat_pipe, categorical_feats)
+], remainder='drop')
+
+preprocessor.fit(X_train)
+X_train_proc = preprocessor.transform(X_train)
+X_test_proc = preprocessor.transform(X_test)
+
+# Build processed feature names
+ohe_cols = preprocessor.named_transformers_['cat'].named_steps['ohe'].get_feature_names_out(categorical_feats).tolist()
+proc_feature_names = numeric_feats + ohe_cols
+X_train_proc = pd.DataFrame(X_train_proc, columns=proc_feature_names, index=X_train.index)
+X_test_proc = pd.DataFrame(X_test_proc, columns=proc_feature_names, index=X_test.index)
+
+print("Processed feature shape:", X_train_proc.shape)
+
+
+# ==========================
+# 9. Define models
+# ==========================
+models = {
+    'LinearRegression': LinearRegression(),
+    'Ridge': Ridge(alpha=1.0, random_state=42),
+    'SVR': SVR(kernel='rbf', C=1.0, epsilon=0.1),
+    'RandomForest': RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1),
+    'XGBoost': xgb.XGBRegressor(n_estimators=200, random_state=42, objective='reg:squarederror', n_jobs=1),
+    'LightGBM': lgb.LGBMRegressor(n_estimators=200, random_state=42, n_jobs=-1),
+    'MLP': MLPRegressor(hidden_layer_sizes=(128,64), max_iter=500, random_state=42)
+}
+
+# ==========================
+# 10. Train, predict, evaluate (LightGBM-safe)
+# ==========================
+
+# Fully clean feature names for LightGBM
+def clean_feature_names(feat_list):
+    import re
+    clean_list = []
+    for f in feat_list:
+        # Replace any character that is not alphanumeric or underscore with underscore
+        new_f = re.sub(r'[^A-Za-z0-9_]', '_', f)
+        clean_list.append(new_f)
+    return clean_list
+
+proc_feature_names_clean = clean_feature_names(proc_feature_names)
+X_train_proc.columns = proc_feature_names_clean
+X_test_proc.columns = proc_feature_names_clean
+
+results = []
+for name, model in models.items():
+    print(f"Training {name} ...")
+    model.fit(X_train_proc, y_train)
+    preds = model.predict(X_test_proc)
+    mae = mean_absolute_error(y_test, preds)
+    rmse = mean_squared_error(y_test, preds, squared=False)
+    r2 = r2_score(y_test, preds)
+    results.append({'model': name, 'mae': mae, 'rmse': rmse, 'r2': r2, 'model_obj': model})
+    print(f"  {name} -> MAE={mae:.4f}, RMSE={rmse:.4f}, R2={r2:.4f}")
+
+results_df = pd.DataFrame(results).sort_values('rmse').reset_index(drop=True)
+display(results_df[['model','mae','rmse','r2']])
+
+
+
+# ==========================
+# 11. Visualization
+# ==========================
+# RMSE barplot
+plt.figure(figsize=(8,5))
+sns.barplot(data=results_df, x='rmse', y='model', palette='viridis')
+plt.title('Model RMSE Comparison')
+plt.xlabel('RMSE')
+plt.show()
+
+# Best model: Actual vs Predicted
+best_row = results_df.iloc[0]
+best_model = best_row['model_obj']
+best_name = best_row['model']
+preds_best = best_model.predict(X_test_proc)
+
+plt.figure(figsize=(12,5))
+plt.plot(y_test.values, label='Actual', marker='o')
+plt.plot(preds_best, label=f'Predicted ({best_name})', marker='x')
+plt.legend()
+plt.title(f'Actual vs Predicted CO2 - Best Model: {best_name}')
+plt.xlabel('Sample index')
+plt.ylabel(CO2_COL)
+plt.show()
+
+# ==========================
+# 12. Feature Importance
+# ==========================
+def plot_feature_importance(model, feature_names, topn=20):
+    if hasattr(model, 'feature_importances_'):
+        fi = model.feature_importances_
+        fi_df = pd.DataFrame({'feature': feature_names, 'importance': fi}).sort_values('importance', ascending=False).head(topn)
+        plt.figure(figsize=(8,6))
+        sns.barplot(data=fi_df, x='importance', y='feature')
+        plt.title('Feature Importance')
+        plt.show()
+    else:
+        print("No feature_importances_ available for this model.")
+
+if best_name in ['RandomForest', 'XGBoost', 'LightGBM']:
+    plot_feature_importance(best_model, proc_feature_names)
+
+
+# ==========================
+# 13. Save Best Model & Preprocessor
+# ==========================
+joblib.dump(best_model, 'best_model.pkl')
+joblib.dump(preprocessor, 'preprocessor.pkl')
+results_df[['model','mae','rmse','r2']].to_csv('model_comparison.csv', index=False)
+print("Saved: best_model.pkl, preprocessor.pkl, model_comparison.csv")
+
+# ==========================
+# Journal-Quality Visualizations
+# ==========================
+
+sns.set(style="whitegrid", palette="muted", font_scale=1.3)  # larger font, muted colors
+
+# 1️⃣ Model Performance Table
+results_df_sorted = results_df.sort_values('rmse').reset_index(drop=True)
+print("=== Model Performance Comparison ===")
+display(results_df_sorted[['model','mae','rmse','r2']])
+
+# 2️⃣ Actual vs Predicted (all models)
+plt.figure(figsize=(16,7))
+colors = sns.color_palette("tab10", n_colors=len(results_df_sorted))
+for i, row in results_df_sorted.iterrows():
+    preds = row['model_obj'].predict(X_test_proc)
+    plt.plot(preds, label=f"{row['model']}", linestyle='--', marker='o', markersize=5, color=colors[i])
+plt.plot(y_test.values, label='Actual', color='black', linewidth=2.5)
+plt.title("Actual vs Predicted CO2 for All Models", fontsize=18)
+plt.xlabel("Sample Index", fontsize=14)
+plt.ylabel(CO2_COL, fontsize=14)
+plt.legend(fontsize=12)
+plt.tight_layout()
+plt.show()
+
+# 3️⃣ Residual Distribution
+plt.figure(figsize=(16,7))
+for i, row in results_df_sorted.iterrows():
+    preds = row['model_obj'].predict(X_test_proc)
+    residuals = y_test.values - preds
+    sns.kdeplot(residuals, label=row['model'], fill=True, alpha=0.4, linewidth=2)
+plt.title("Residual Distribution for All Models", fontsize=18)
+plt.xlabel("Residuals (Actual - Predicted)", fontsize=14)
+plt.ylabel("Density", fontsize=14)
+plt.legend(fontsize=12)
+plt.tight_layout()
+plt.show()
+
+# 4️⃣ Feature Importance for Tree Models
+tree_models = ['RandomForest', 'XGBoost', 'LightGBM']
+for tm in tree_models:
+    if tm in results_df_sorted['model'].values:
+        model_obj = results_df_sorted[results_df_sorted['model']==tm]['model_obj'].values[0]
+        fi = model_obj.feature_importances_
+        fi_df = pd.DataFrame({'feature': proc_feature_names, 'importance': fi}).sort_values('importance', ascending=True).tail(15)
+        plt.figure(figsize=(10,7))
+        sns.barplot(x='importance', y='feature', data=fi_df, palette='plasma')
+        plt.title(f"Feature Importance - {tm}", fontsize=16)
+        plt.xlabel("Importance", fontsize=14)
+        plt.ylabel("Feature", fontsize=14)
+        plt.tight_layout()
+        plt.show()
+
+# 5️⃣ Correlation Heatmap (Numeric)
+plt.figure(figsize=(10,7))
+sns.heatmap(df[numeric_feats].corr(), annot=True, fmt=".2f", cmap='Spectral', cbar=True, linewidths=0.5)
+plt.title("Correlation Heatmap of Numeric Features", fontsize=16)
+plt.tight_layout()
+plt.show()
+
+# 6️⃣ Boxplot of Predicted vs Actual (Best Model)
+plt.figure(figsize=(10,6))
+preds_best = best_model.predict(X_test_proc)
+df_plot = pd.DataFrame({'Actual': y_test.values, 'Predicted': preds_best})
+sns.boxplot(data=df_plot, palette="Set2")
+plt.title(f"Boxplot of Actual vs Predicted CO2 - Best Model: {best_name}", fontsize=16)
+plt.ylabel(CO2_COL, fontsize=14)
+plt.tight_layout()
+plt.show()
+
+# 7️⃣ Scatter Plot Actual vs Predicted with R²
+plt.figure(figsize=(8,6))
+plt.scatter(y_test, preds_best, alpha=0.7, color='tab:blue', edgecolors='k', s=80)
+plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], 'r--', lw=3)
+r2_val = r2_score(y_test, preds_best)
+plt.title(f"Actual vs Predicted Scatter - Best Model: {best_name} (R²={r2_val:.3f})", fontsize=16)
+plt.xlabel("Actual CO2", fontsize=14)
+plt.ylabel("Predicted CO2", fontsize=14)
+plt.grid(True, linestyle='--', alpha=0.6)
+plt.tight_layout()
+plt.show()
+
+
+# ==========================
+# Journal-Ready Output: Table + Figures
+# ==========================
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+sns.set(style="whitegrid", palette="muted", font_scale=1.2)  # journal style
+
+# --------------------------
+# Table 1: Model Metrics
+# --------------------------
+results_df_sorted = results_df.sort_values('rmse').reset_index(drop=True)
+print("=== Table 1: Model Performance Metrics ===")
+display(results_df_sorted[['model','mae','rmse','r2']])
+
+# --------------------------
+# Figure 1: Actual vs Predicted CO2 (Best Model)
+# --------------------------
+best_model = results_df_sorted.iloc[0]['model_obj']
+best_name = results_df_sorted.iloc[0]['model']
+preds_best = best_model.predict(X_test_proc)
+
+plt.figure(figsize=(12,6))
+plt.plot(y_test.values, label='Actual', color='black', linewidth=2.5, marker='o')
+plt.plot(preds_best, label=f'Predicted ({best_name})', color='tab:blue', linewidth=2, marker='x')
+plt.title(f'Actual vs Predicted CO2 - Best Model ({best_name})', fontsize=16)
+plt.xlabel('Sample Index', fontsize=14)
+plt.ylabel(CO2_COL, fontsize=14)
+plt.legend(fontsize=12)
+plt.tight_layout()
+plt.show()
+
+# --------------------------
+# Figure 2: Feature Importance (Tree-Based Model)
+# --------------------------
+def plot_feature_importance(model, feature_names, topn=15):
+    if hasattr(model, 'feature_importances_'):
+        fi = model.feature_importances_
+        fi_df = pd.DataFrame({'feature': feature_names, 'importance': fi}).sort_values('importance', ascending=True).tail(topn)
+        plt.figure(figsize=(10,7))
+        sns.barplot(x='importance', y='feature', data=fi_df, palette='plasma')
+        plt.title(f'Feature Importance - {best_name}', fontsize=16)
+        plt.xlabel('Importance', fontsize=14)
+        plt.ylabel('Feature', fontsize=14)
+        plt.tight_layout()
+        plt.show()
+    else:
+        print(f"No feature_importances_ for {best_name}!")
+
+# Plot for tree-based models only
+if best_name in ['RandomForest', 'XGBoost', 'LightGBM']:
+    plot_feature_importance(best_model, proc_feature_names, topn=15)
+
+# --------------------------
+# Figure 3: Residual Distribution (Optional)
+# --------------------------
+residuals = y_test.values - preds_best
+plt.figure(figsize=(12,6))
+sns.histplot(residuals, bins=25, kde=True, color='tab:orange', edgecolor='k', alpha=0.7)
+plt.title(f'Residual Distribution - Best Model ({best_name})', fontsize=16)
+plt.xlabel('Residuals (Actual - Predicted)', fontsize=14)
+plt.ylabel('Frequency / Density', fontsize=14)
+plt.tight_layout()
+plt.show()
+
+# --------------------------
+# Optional Extras (if space allows)
+# --------------------------
+
+# Correlation Heatmap
+plt.figure(figsize=(10,7))
+sns.heatmap(df[numeric_feats].corr(), annot=True, fmt=".2f", cmap='Spectral', linewidths=0.5)
+plt.title('Correlation Heatmap of Numeric Features', fontsize=16)
+plt.tight_layout()
+plt.show()
+
+# Boxplot: Predicted vs Actual
+plt.figure(figsize=(10,6))
+df_box = pd.DataFrame({'Actual': y_test.values, 'Predicted': preds_best})
+sns.boxplot(data=df_box, palette="Set2")
+plt.title(f'Boxplot: Actual vs Predicted CO2 - Best Model ({best_name})', fontsize=16)
+plt.ylabel(CO2_COL, fontsize=14)
+plt.tight_layout()
+plt.show()
+
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# ==============================
+# Predict Future CO₂ Emissions (2021–2030) for All Countries
+# ==============================
+
+future_years = np.arange(df['year'].max() + 1, 2031)  # From next year up to 2030
+future_results = []
+
+for country in df['country_name'].unique():
+    country_df = df[df['country_name'] == country].sort_values('year')
+
+    # If the country has at least 3 previous years
+    if len(country_df) < 3:
+        continue
+
+    # Last 3 CO₂ values to create lag features
+    lag_values = country_df['value'].values[-3:].tolist()
+
+    for year in future_years:
+        co2_lag_1, co2_lag_2, co2_lag_3 = lag_values[-1], lag_values[-2], lag_values[-3]
+        co2_roll_mean_3 = np.mean([co2_lag_1, co2_lag_2, co2_lag_3])
+
+        temp_df = pd.DataFrame({
+            'year': [year],
+            'country_name': [country],
+            'co2_lag_1': [co2_lag_1],
+            'co2_lag_2': [co2_lag_2],
+            'co2_lag_3': [co2_lag_3],
+            'co2_roll_mean_3': [co2_roll_mean_3]
+        })
+
+        # Transform and predict
+        X_future_proc = preprocessor.transform(temp_df)
+        predicted = best_model.predict(X_future_proc)[0]
+
+        # Append result
+        future_results.append([country, year, predicted])
+
+        # Update lags
+        lag_values.append(predicted)
+        lag_values.pop(0)
+
+# Convert to DataFrame
+future_df_all = pd.DataFrame(future_results, columns=['country_name', 'year', 'Predicted_CO2'])
+print("✅ Future predictions generated for all countries up to 2030!")
+display(future_df_all.head(10))
+
+# Save to CSV
+future_df_all.to_csv("future_co2_predictions_2021_2030.csv", index=False)
+print("📂 Saved: future_co2_predictions_2021_2030.csv")
+
+
+
+# Choose example country
+example_country = 'Bangladesh'  # change as you want
+
+past_data = df[df['country_name'] == example_country]
+future_data = future_df_all[future_df_all['country_name'] == example_country]
+
+plt.figure(figsize=(10,6))
+plt.plot(past_data['year'], past_data['value'], marker='o', color='royalblue', label='Historical')
+plt.plot(future_data['year'], future_data['Predicted_CO2'], marker='x', linestyle='--', color='red', label='Predicted Future')
+
+plt.title(f'Future CO₂ Emission Forecast (2021–2030): {example_country}', fontsize=15, fontweight='bold')
+plt.xlabel('Year', fontsize=13)
+plt.ylabel('CO₂ Emissions (kt)', fontsize=13)
+plt.legend()
+plt.grid(alpha=0.3)
+plt.show()
+
+
+import plotly.express as px
+import pycountry
+
+# Select predictions for 2030 only
+future_2030 = future_df_all[future_df_all['year'] == 2030].copy()
+
+# For mapping, we need ISO Alpha-3 country codes
+# Your dataset already has country codes? If not, we can use pycountry to map names
+import pycountry
+
+def get_iso3(name):
+    try:
+        return pycountry.countries.lookup(name).alpha_3
+    except:
+        return None
+
+future_2030['iso_alpha'] = future_2030['country_name'].apply(get_iso3)
+future_2030 = future_2030.dropna(subset=['iso_alpha'])
+
+
+fig = px.choropleth(
+    future_2030,
+    locations='iso_alpha',
+    color='Predicted_CO2',
+    hover_name='country_name',
+    color_continuous_scale='YlOrRd',  # yellow→orange→red
+    title='Predicted CO₂ Emissions in 2030 by Country',
+)
+
+fig.update_layout(
+    coloraxis_colorbar=dict(title='CO₂ Emissions (kt)'),
+    geo=dict(showframe=False, showcoastlines=True)
+)
+
+fig.show()
